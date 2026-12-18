@@ -10,6 +10,12 @@
       - "5434:5432"
     volumes:
       - gymcore_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     restart: unless-stopped
 
   gymcore_api:
@@ -19,7 +25,8 @@
       dockerfile: Dockerfile
     container_name: gymcore_api
     depends_on:
-      - gymcore_db
+      gymcore_db:
+        condition: service_healthy
     env_file:
       - .env
     environment:

@@ -1,6 +1,7 @@
 ﻿using GymCore.Application.Common.Interfaces;
 using GymCore.Domain.Entities;
 using GymCore.Domain.Enums;
+using GymCore.Infrastructure.Data.Resilience;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -19,36 +20,56 @@ namespace GymCore.Api.Workers
         {
             logger.LogInformation("Schedule Generator Worker started.");
 
-            while (!stoppingToken.IsCancellationRequested)
+            using var timer = new PeriodicTimer(TimeSpan.FromHours(12));
+
+            try
             {
-                try
+                do
                 {
-                    using var scope = serviceProvider.CreateScope();
-                    var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
-
-                    // We are aiming exactly 14 days ahead (rolling window)
-                    var targetDate = DateTime.UtcNow.Date.AddDays(14);
-
-                    if (targetDate.DayOfWeek == DayOfWeek.Monday || targetDate.DayOfWeek == DayOfWeek.Thursday)
+                    try
                     {
-                        var alreadyGenerated = await context.GroupClasses
-                            .AnyAsync(c => c.StartTime.Date == targetDate, stoppingToken);
-
-                        if (!alreadyGenerated)
-                        {
-                            logger.LogInformation($"Generating automatic schedule for {targetDate:yyyy-MM-dd}...");
-                            await GenerateScheduleForDay(context, targetDate, stoppingToken);
-                            logger.LogInformation($"Schedule for {targetDate:yyyy-MM-dd} generated successfully.");
-                        }
+                        await TransientDatabaseRetryExecutor.ExecuteAsync(
+                            nameof(ScheduleGeneratorWorker),
+                            RunCycleAsync,
+                            logger,
+                            cancellationToken: stoppingToken);
+                    }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "An error occurred while generating the schedule.");
                     }
                 }
-                catch (Exception ex)
-                {
-                    logger.LogError(ex, "An error occurred while generating the schedule.");
-                }
+                while (await timer.WaitForNextTickAsync(stoppingToken));
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // Graceful shutdown requested while waiting for the next cycle.
+            }
+        }
 
-                // Put the worker to sleep for 12 hours
-                await Task.Delay(TimeSpan.FromHours(12), stoppingToken);
+        private async Task RunCycleAsync(CancellationToken cancellationToken)
+        {
+            using var scope = serviceProvider.CreateScope();
+            var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+
+            // We are aiming exactly 14 days ahead (rolling window)
+            var targetDate = DateTime.UtcNow.Date.AddDays(14);
+
+            if (targetDate.DayOfWeek == DayOfWeek.Monday || targetDate.DayOfWeek == DayOfWeek.Thursday)
+            {
+                var alreadyGenerated = await context.GroupClasses
+                    .AnyAsync(c => c.StartTime.Date == targetDate, cancellationToken);
+
+                if (!alreadyGenerated)
+                {
+                    logger.LogInformation("Generating automatic schedule for {TargetDate:yyyy-MM-dd}...", targetDate);
+                    await GenerateScheduleForDay(context, targetDate, cancellationToken);
+                    logger.LogInformation("Schedule for {TargetDate:yyyy-MM-dd} generated successfully.", targetDate);
+                }
             }
         }
 
@@ -57,10 +78,13 @@ namespace GymCore.Api.Workers
             var random = new Random();
 
             var coaches = await context.Users
+                .AsNoTracking()
                 .Where(u => u.Role == UserRole.Coach && u.IsActive)
                 .ToListAsync(ct);
 
-            var rooms = await context.Rooms.ToListAsync(ct);
+            var rooms = await context.Rooms
+                .AsNoTracking()
+                .ToListAsync(ct);
 
             if (!coaches.Any() || !rooms.Any()) return;
             

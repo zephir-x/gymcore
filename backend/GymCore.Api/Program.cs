@@ -3,6 +3,7 @@ using FluentValidation;
 using GymCore.Application.Common.Behaviors;
 using Microsoft.EntityFrameworkCore;
 using GymCore.Infrastructure.Data;
+using GymCore.Infrastructure.Data.Resilience;
 using GymCore.Application.Common.Interfaces;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
@@ -16,8 +17,22 @@ var connectionString = builder.Configuration.GetConnectionString("DefaultConnect
 
 // Since our DbContext is in the Infrastructure project, we need to indicate
 // where EF Core should look for and save migration files
-builder.Services.AddDbContext<ApplicationDbContext>(options =>
-    options.UseNpgsql(connectionString, b => b.MigrationsAssembly("GymCore.Infrastructure")));
+builder.Services.AddSingleton<TransientDatabaseErrorFilteringLoggerFactory>();
+builder.Services.AddSingleton<TransientNpgsqlExecutionStrategyProvider>();
+
+builder.Services.AddDbContext<ApplicationDbContext>((serviceProvider, options) =>
+{
+    var efLoggerFactory = serviceProvider.GetRequiredService<TransientDatabaseErrorFilteringLoggerFactory>();
+    var strategyProvider = serviceProvider.GetRequiredService<TransientNpgsqlExecutionStrategyProvider>();
+
+    options
+        .UseLoggerFactory(efLoggerFactory)
+        .UseNpgsql(connectionString, npgsqlOptions =>
+        {
+            npgsqlOptions.MigrationsAssembly("GymCore.Infrastructure");
+            npgsqlOptions.ExecutionStrategy(strategyProvider.CreateStrategy);
+        });
+});
 
 // Binding the interface to the implementation for Dependency Injection
 builder.Services.AddScoped<IApplicationDbContext>(provider => 

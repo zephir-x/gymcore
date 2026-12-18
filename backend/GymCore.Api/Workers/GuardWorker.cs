@@ -1,76 +1,130 @@
 ﻿using GymCore.Application.Common.Interfaces;
 using GymCore.Domain.Enums;
+using GymCore.Infrastructure.Data.Resilience;
 using Microsoft.EntityFrameworkCore;
 
 namespace GymCore.Api.Workers
 {
-    public class GuardWorker(IServiceScopeFactory scopeFactory, ILogger<GuardWorker> logger) : BackgroundService
+    public class GuardWorker : BackgroundService
     {
+        private static readonly TimeSpan DefaultInterval = TimeSpan.FromHours(1);
+
+        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly ILogger<GuardWorker> _logger;
+        private readonly TimeSpan _interval;
+        private readonly TransientDatabaseRetryOptions _retryOptions;
+        private readonly TimeProvider _timeProvider;
+        private readonly Func<double>? _nextRandom;
+
+        public GuardWorker(IServiceScopeFactory scopeFactory, ILogger<GuardWorker> logger)
+            : this(scopeFactory, logger, DefaultInterval, TransientDatabaseRetryOptions.Default, TimeProvider.System)
+        {
+        }
+
+        internal GuardWorker(
+            IServiceScopeFactory scopeFactory,
+            ILogger<GuardWorker> logger,
+            TimeSpan interval,
+            TransientDatabaseRetryOptions retryOptions,
+            TimeProvider timeProvider,
+            Func<double>? nextRandom = null)
+        {
+            _scopeFactory = scopeFactory;
+            _logger = logger;
+            _interval = interval;
+            _retryOptions = retryOptions;
+            _timeProvider = timeProvider;
+            _nextRandom = nextRandom;
+        }
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            logger.LogInformation("Guard Worker running. Checking database in the background...");
+            _logger.LogInformation("Guard Worker running. Checking database in the background...");
 
-            while (!stoppingToken.IsCancellationRequested)
+            using var timer = new PeriodicTimer(_interval, _timeProvider);
+
+            try
             {
-                try
+                do
                 {
-                    // We create a "dummy" scope to safely retrieve the IApplicationDbContext
-                    using var scope = scopeFactory.CreateScope();
-                    var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
-                    var now = DateTime.UtcNow;
-
-                    // Subscription expiration
-                    var expiredSubscriptions = await context.UserSubscriptions
-                        .Where(s => s.Status == SubscriptionStatus.Active && s.EndDate <= now)
-                        .ToListAsync(stoppingToken);
-
-                    foreach (var sub in expiredSubscriptions)
+                    try
                     {
-                        sub.Expire();
-                        
-                        context.Notifications.Add(new GymCore.Domain.Entities.Notification(
-                            sub.UserId,
-                            "Subscription Expired",
-                            "Your GymCore subscription has ended. Renew your plan today to keep booking classes and personal training sessions!"
-                        ));
-                        
-                        logger.LogInformation($"Subscription {sub.Id} for user {sub.UserId} has been expired.");
+                        await TransientDatabaseRetryExecutor.ExecuteAsync(
+                            nameof(GuardWorker),
+                            RunCycleAsync,
+                            _logger,
+                            _retryOptions,
+                            _timeProvider,
+                            _nextRandom,
+                            stoppingToken);
                     }
-
-                    // Closing the 1:1 session with the Trainer
-                    var completedSlots = await context.TrainerSlots
-                        .Where(s => s.Status == SlotStatus.Booked && s.EndTime <= now)
-                        .ToListAsync(stoppingToken);
-
-                    foreach (var slot in completedSlots)
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                     {
-                        slot.MarkAsCompleted();
-                        
-                        if (slot.ClientId.HasValue)
-                        {
-                            context.Notifications.Add(new GymCore.Domain.Entities.Notification(
-                                slot.ClientId.Value,
-                                "Workout Completed",
-                                "Great job on your 1:1 training session today! Keep up the good work and book your next session soon."
-                            ));
-                        }
-                        
-                        logger.LogInformation($"Session 1:1 (Slot {slot.Id}) has been marked as completed.");
+                        break;
                     }
-
-                    // We save changes if anything has been modified
-                    if (expiredSubscriptions.Any() || completedSlots.Any())
+                    catch (Exception ex)
                     {
-                        await context.SaveChangesAsync(stoppingToken);
+                        _logger.LogError(ex, "An error occurred in the Guard Worker.");
                     }
                 }
-                catch (Exception ex)
+                while (await timer.WaitForNextTickAsync(stoppingToken));
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // Graceful shutdown requested while waiting for the next cycle.
+            }
+        }
+
+        private async Task RunCycleAsync(CancellationToken cancellationToken)
+        {
+            // Fresh scope per attempt prevents leaking tracked entities across cycles or retries.
+            using var scope = _scopeFactory.CreateScope();
+            var context = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+            var now = _timeProvider.GetUtcNow().UtcDateTime;
+
+            // Tracked queries are required here because matching rows are mutated and saved below.
+            var expiredSubscriptions = await context.UserSubscriptions
+                .Where(s => s.Status == SubscriptionStatus.Active && s.EndDate <= now)
+                .ToListAsync(cancellationToken);
+
+            foreach (var sub in expiredSubscriptions)
+            {
+                sub.Expire();
+
+                context.Notifications.Add(new GymCore.Domain.Entities.Notification(
+                    sub.UserId,
+                    "Subscription Expired",
+                    "Your GymCore subscription has ended. Renew your plan today to keep booking classes and personal training sessions!"
+                ));
+
+                _logger.LogInformation("Subscription {SubscriptionId} for user {UserId} has been expired.", sub.Id, sub.UserId);
+            }
+
+            // Closing the 1:1 session with the Trainer
+            var completedSlots = await context.TrainerSlots
+                .Where(s => s.Status == SlotStatus.Booked && s.EndTime <= now)
+                .ToListAsync(cancellationToken);
+
+            foreach (var slot in completedSlots)
+            {
+                slot.MarkAsCompleted();
+
+                if (slot.ClientId.HasValue)
                 {
-                    logger.LogError(ex, "An error occurred in the Guard Worker.");
+                    context.Notifications.Add(new GymCore.Domain.Entities.Notification(
+                        slot.ClientId.Value,
+                        "Workout Completed",
+                        "Great job on your 1:1 training session today! Keep up the good work and book your next session soon."
+                    ));
                 }
 
-                // Wait an hour before checking again
-                await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
+                _logger.LogInformation("Session 1:1 (Slot {SlotId}) has been marked as completed.", slot.Id);
+            }
+
+            // We save changes if anything has been modified
+            if (expiredSubscriptions.Count > 0 || completedSlots.Count > 0)
+            {
+                await context.SaveChangesAsync(cancellationToken);
             }
         }
     }
